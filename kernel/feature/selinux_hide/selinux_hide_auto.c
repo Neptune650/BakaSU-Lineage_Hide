@@ -201,6 +201,59 @@ static write_op_fn orig_context_write, orig_access_write;
     #endif
 // clang-format on
 
+#ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+static const char *const ksu_selinux_hide_blocked_contexts[] = {
+    "u:r:ksu:s0",
+    "u:object_r:ksu_file:s0",
+    "u:r:magisk:s0",
+    "u:object_r:magisk_file:s0",
+    "u:object_r:lsposed_file:s0",
+    "u:r:droidspacesd:s0",
+    "u:r:msd_app:s0",
+    "u:r:msd_daemon:s0",
+    "u:object_r:xposed_data:s0",
+    "u:r:adbroot:s0",
+    "u:object_r:xposed_file:s0",
+    "u:object_r:zygisk_file:s0",
+    "u:object_r:yukizygisk_file:s0",
+    "u:r:kp:s0",
+};
+
+static bool ksu_selinux_hide_blocked_context(const void *value, size_t size)
+{
+    const char *context = (const char *)value;
+    size_t context_len, i;
+
+    if (!context || !size)
+        return false;
+
+    context_len = strnlen(context, size);
+    for (i = 0; i < sizeof(ksu_selinux_hide_blocked_contexts) / sizeof(ksu_selinux_hide_blocked_contexts[0]); i++) {
+        const char *blocked = ksu_selinux_hide_blocked_contexts[i];
+        size_t blocked_len = strlen(blocked);
+
+        if (context_len >= blocked_len && !memcmp(context, blocked, blocked_len) &&
+            (context_len == blocked_len || context[blocked_len] == ':'))
+            return true;
+    }
+    return false;
+}
+
+static bool ksu_selinux_hide_blocked_context_text(const char *text, size_t size)
+{
+    size_t i;
+
+    if (!text || !size)
+        return false;
+
+    for (i = 0; i < sizeof(ksu_selinux_hide_blocked_contexts) / sizeof(ksu_selinux_hide_blocked_contexts[0]); i++) {
+        if (strnstr(text, ksu_selinux_hide_blocked_contexts[i], size))
+            return true;
+    }
+    return false;
+}
+#endif /* CONFIG_KSU_SELINUX_HIDE_EXPAND */
+
 static ssize_t my_write_context(struct file *file, char *buf, size_t size)
 {
     // apply to all app uids
@@ -222,6 +275,13 @@ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
         goto out;
     }
 
+#ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+    if (ksu_selinux_hide_blocked_context_text(buf, size)) {
+        length = -EINVAL;
+        goto out;
+    }
+#endif
+
     length = security_sid_to_context_with_policy(backup_sepolicy, sid, &canon, &len);
     if (length)
         goto out;
@@ -230,6 +290,13 @@ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
                                          NULL);
     if (length)
         goto out;
+
+#ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+    if (ksu_selinux_hide_blocked_context_text(buf, size)) {
+        length = -EINVAL;
+        goto out;
+    }
+#endif
 
     length = ksu_security_sid_to_context(backup_policydb, backup_sidtab, sid, &canon, &len);
     if (length)
@@ -262,6 +329,14 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
     u16 tclass;
     struct av_decision avd;
     ssize_t length;
+
+#ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+    if ((strnstr(buf, "u:r:shell:s0", size) && strnstr(buf, "u:r:su:s0", size)) ||
+        strnstr(buf, "u:r:fsck_untrusted:s0", size) || ksu_selinux_hide_blocked_context_text(buf, size)) {
+        length = -EINVAL;
+        goto out;
+    }
+#endif
 
     length = ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
     if (length)
@@ -394,6 +469,13 @@ int __nocfi ksu_handle_selinux_setprocattr(struct task_struct *p, char *name, vo
         if (error) {
             return error;
         }
+#ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+        // Reject hidden privileged contexts only after the same backup-policy
+        // parse an invalid context takes, so rejection timing stays symmetric.
+        if (ksu_selinux_hide_blocked_context(str, size)) {
+            return -EINVAL;
+        }
+#endif
     }
 
     new = prepare_creds();
@@ -492,6 +574,16 @@ int __nocfi ksu_handle_selinux_inode_setxattr(struct dentry *dentry, const char 
     // Keep native force parsing for callers with CAP_MAC_ADMIN
     if (!cap_capable_fn || !cap_capable_fn(current_cred(), &init_user_ns, CAP_MAC_ADMIN, CAP_OPT_NOAUDIT))
         goto call_orig;
+
+#ifdef CONFIG_KSU_SELINUX_HIDE_EXPAND
+    // App Zygote NETLINK_SELINUX socket context probes reach this hook via
+    // setxattr("/proc/self/fd/<fd>", "security.selinux", ...). Hide privileged
+    // contexts as nonexistent before validating against the backup policy,
+    // otherwise contexts present in the original ROM policy (e.g. adbroot)
+    // still yield EACCES and disclose their existence.
+    if (ksu_selinux_hide_blocked_context(value, size))
+        return -EINVAL;
+#endif
 
     sbsec = ksu_selinux_superblock(inode->i_sb);
 #ifdef SBLABEL_MNT

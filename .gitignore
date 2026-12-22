@@ -7,3 +7,4 @@ build.sh
 out
 manager/mobile/release
 manager/wear/release
+*.bak

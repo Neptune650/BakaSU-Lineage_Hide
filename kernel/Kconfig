@@ -61,6 +61,15 @@ config KSU_MULTI_MANAGER_SUPPORT
 	help
 		Enable multi KernelSU manager support
 
+config KSU_SELINUX_HIDE_EXPAND
+    bool "Enable expanded SELinux context hiding"
+    depends on KSU
+    default y
+    help
+        Block privileged SELinux context probes from application UIDs in
+        KernelSU selinux_hide, rejecting hidden privileged contexts and
+        shell/su/fsck_untrusted probes in the backup-policy fallback.
+
 choice
 	prompt "KernelSU Hooking Method"
 	depends on KSU
@@ -235,6 +244,14 @@ config KSU_SUSFS_PRIORITY_UID_FILTER
     help
         Hide configured application UIDs from getpriority, setpriority,
         ioprio_get, and ioprio_set for unprivileged app processes.
+
+config KSU_SUSFS_LINEAGE_HIDE
+    bool "Enable hiding LineageOS names in procfs paths"
+    depends on KSU_SUSFS
+    default y
+    help
+        Rewrite LineageOS identifiers in procfs path output shown to
+        application processes, following SUSFS visibility rules.
 
 endmenu
 
